@@ -1,8 +1,8 @@
 # Changelog
 
-## 0.1.20 — unreleased
+## 0.1.20
 
-- Snapshots: landscape-only day/night placeholders (`placeholder_{day,night}.jpg` at 1280×720). Cover-crop to any HAP size; no portrait/`_wide` dual assets.
+- Snapshots: eight seasonal 16:9 placeholders (`placeholder_{spring,summer,autumn,winter}_{day,night}.jpg` at 1280×720). Season follows the local meteorological calendar in Europe/Rome (Mar–May spring, Jun–Aug summer, Sep–Nov autumn, Dec–Feb winter); day/night still follows sunrise/sunset at Peraga. Cover-crop to any HAP size; no portrait/`_wide` pair and no single day/night files.
 - Talkback latency: inject low-probe / low-delay / declared `libopus` flags before HomeKit RTSP `-i`; log `after_ms` to first uplink frame and first non-silence frame.
 - Speex uplink quality: libspeex `-abr 0 -cbr_quality 8 -frames_per_packet 1` (~18 kbps NB), no extra resample on the PCM→Speex path.
 - Optional **Echo cancellation** setting (off by default): SpeexDSP AEC on downlink using uplink PCM as reference (`libspeexdsp`); gain still applies. Falls back if the library is missing.

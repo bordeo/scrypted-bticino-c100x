@@ -1,18 +1,21 @@
-"""Snapshot JPEG helpers: day/night placeholders and HAP size cover-crop.
+"""Snapshot JPEG helpers: seasonal day/night placeholders and HAP cover-crop.
 
 HomeKit / Scrypted may request a width×height (often 1280×720 for the Cameras
-tile). We load the landscape day/night placeholder, center-crop (cover — never
-stretch), then resize to the exact requested pixel size (long side capped at
-1280). Without a requested size we return the landscape asset as-is.
+tile). We load the 16:9 placeholder for the meteorological season and local
+sunrise/sunset, center-crop (cover — never stretch), then resize to the exact
+requested pixel size (long side capped at 1280). Without a requested size we
+return the landscape asset as-is.
 """
 
 from __future__ import annotations
 
 import io
 import logging
+from datetime import date, datetime
 from typing import Any
+from zoneinfo import ZoneInfo
 
-from .assets import load_placeholder_jpeg
+from .assets import SEASONS, load_placeholder_jpeg
 from .sun import (
     DEFAULT_LATITUDE,
     DEFAULT_LONGITUDE,
@@ -145,6 +148,47 @@ def resize_jpeg_cover(
         return jpeg
 
 
+
+# Meteorological seasons (not astronomical solstice/equinox).
+_SEASON_BY_MONTH = {
+    1: "winter",
+    2: "winter",
+    3: "spring",
+    4: "spring",
+    5: "spring",
+    6: "summer",
+    7: "summer",
+    8: "summer",
+    9: "autumn",
+    10: "autumn",
+    11: "autumn",
+    12: "winter",
+}
+
+
+def meteorological_season(when=None, *, tz_name: str = DEFAULT_TIMEZONE) -> str:
+    """Return spring/summer/autumn/winter for the local date in ``tz_name``.
+
+    March–May spring, June–August summer, September–November autumn,
+    December–February winter. Naive datetimes are treated as local in
+    ``tz_name`` (default Europe/Rome).
+    """
+    tz = ZoneInfo(tz_name)
+    if when is None:
+        local_date = datetime.now(tz).date()
+    elif isinstance(when, datetime):
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=tz)
+        local_date = when.astimezone(tz).date()
+    elif isinstance(when, date):
+        local_date = when
+    else:
+        raise TypeError(f"unsupported when: {type(when)!r}")
+    season = _SEASON_BY_MONTH[local_date.month]
+    assert season in SEASONS
+    return season
+
+
 def choose_placeholder_jpeg(
     *,
     latitude: float = DEFAULT_LATITUDE,
@@ -152,14 +196,20 @@ def choose_placeholder_jpeg(
     tz_name: str = DEFAULT_TIMEZONE,
     when=None,
 ) -> bytes:
-    """Load day/night landscape placeholder for the configured coordinates."""
+    """Load the seasonal day/night landscape placeholder.
+
+    Season follows the local calendar date in ``tz_name`` (meteorological
+    quarters). Day/night follows sunrise/sunset at the configured
+    coordinates (default Peraga / Vigonza).
+    """
     night = not is_daylight(
         when,
         latitude=clamp_latitude(latitude),
         longitude=clamp_longitude(longitude),
         tz_name=tz_name,
     )
-    return load_placeholder_jpeg(night=night)
+    season = meteorological_season(when, tz_name=tz_name)
+    return load_placeholder_jpeg(night=night, season=season)
 
 
 def render_snapshot_jpeg(
@@ -173,9 +223,9 @@ def render_snapshot_jpeg(
 ) -> bytes:
     """Build the final snapshot JPEG for ``takePicture``.
 
-    If ``jpeg`` is None, choose a day/night landscape placeholder. Always
-    cover-crop to the requested size when present; otherwise return the
-    landscape asset as-is.
+    If ``jpeg`` is None, choose a seasonal day/night landscape placeholder.
+    Always cover-crop to the requested size when present; otherwise return
+    the landscape asset as-is.
     """
     size = parse_picture_size(options)
     if jpeg is None:

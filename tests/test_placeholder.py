@@ -1,43 +1,70 @@
-"""Day/night placeholders, crop math, and snapshot sizing."""
+"""Seasonal day/night placeholders, crop math, and snapshot sizing."""
 
 from __future__ import annotations
 
 import io
-from datetime import datetime
+from datetime import date, datetime
 from zoneinfo import ZoneInfo
 
 import pytest
 from PIL import Image
 
 from c100x.assets import (
-    PLACEHOLDER_DAY_PATH,
-    PLACEHOLDER_NIGHT_PATH,
+    CITOFONO_PLACEHOLDER_PATH,
     PLACEHOLDER_SIZE,
+    SEASONS,
     load_placeholder_jpeg,
+    placeholder_path,
 )
 from c100x.snapshot import (
     choose_placeholder_jpeg,
     cover_crop_box,
     fit_within_long_side,
+    meteorological_season,
     parse_picture_size,
     render_snapshot_jpeg,
     resize_jpeg_cover,
 )
 from c100x.sun import DEFAULT_TIMEZONE, is_daylight, solar_events
 
+_SEASONAL_FILES = [
+    placeholder_path(season, night=night)
+    for season in SEASONS
+    for night in (False, True)
+]
 
-def test_placeholder_day_night_assets_exist() -> None:
-    assert PLACEHOLDER_DAY_PATH.is_file()
-    assert PLACEHOLDER_NIGHT_PATH.is_file()
-    day = load_placeholder_jpeg(night=False)
-    night = load_placeholder_jpeg(night=True)
-    for blob in (day, night):
+
+def test_placeholder_seasonal_assets_exist() -> None:
+    for path in _SEASONAL_FILES:
+        assert path.is_file(), path
+        blob = path.read_bytes()
         assert blob.startswith(b"\xff\xd8\xff") and blob.endswith(b"\xff\xd9")
-        assert len(blob) < 100_000
-    with Image.open(PLACEHOLDER_DAY_PATH) as img:
-        assert img.size == PLACEHOLDER_SIZE == (1280, 720)
-    with Image.open(PLACEHOLDER_NIGHT_PATH) as img:
-        assert img.size == (1280, 720)
+        assert 20_000 < len(blob) < 400_000
+        with Image.open(path) as img:
+            assert img.size == PLACEHOLDER_SIZE == (1280, 720)
+    # Old single day/night pair must not ship.
+    assets = CITOFONO_PLACEHOLDER_PATH.parent
+    assert not (assets / "placeholder_day.jpg").exists()
+    assert not (assets / "placeholder_night.jpg").exists()
+
+
+def test_meteorological_season_examples() -> None:
+    tz = ZoneInfo(DEFAULT_TIMEZONE)
+    assert meteorological_season(date(2026, 11, 20), tz_name=DEFAULT_TIMEZONE) == "autumn"
+    assert meteorological_season(datetime(2026, 11, 20, 16, 0, tzinfo=tz)) == "autumn"
+    assert meteorological_season(date(2026, 1, 10), tz_name=DEFAULT_TIMEZONE) == "winter"
+    assert meteorological_season(datetime(2026, 1, 10, 12, 0, tzinfo=tz)) == "winter"
+
+
+def test_meteorological_season_boundaries() -> None:
+    assert meteorological_season(date(2026, 3, 1)) == "spring"
+    assert meteorological_season(date(2026, 5, 31)) == "spring"
+    assert meteorological_season(date(2026, 6, 1)) == "summer"
+    assert meteorological_season(date(2026, 8, 31)) == "summer"
+    assert meteorological_season(date(2026, 9, 1)) == "autumn"
+    assert meteorological_season(date(2026, 11, 30)) == "autumn"
+    assert meteorological_season(date(2026, 12, 1)) == "winter"
+    assert meteorological_season(date(2026, 2, 28)) == "winter"
 
 
 def test_cover_crop_box_wider_source() -> None:
@@ -55,6 +82,10 @@ def test_cover_crop_box_taller_source() -> None:
     assert abs(crop_w / 720 - 720 / 1280) < 0.02
 
 
+def test_cover_crop_box_landscape_to_self_is_identity() -> None:
+    assert cover_crop_box(1280, 720, 1280, 720) == (0, 0, 1280, 720)
+
+
 def test_fit_within_long_side_caps_1280() -> None:
     assert fit_within_long_side(640, 480) == (640, 480)
     w, h = fit_within_long_side(2560, 1440)
@@ -69,54 +100,42 @@ def test_parse_picture_size() -> None:
 
 
 def test_resize_jpeg_cover_matches_requested_size() -> None:
-    raw = load_placeholder_jpeg(night=False)
+    raw = load_placeholder_jpeg(night=False, season="autumn")
     out = resize_jpeg_cover(raw, 320, 240)
     with Image.open(io.BytesIO(out)) as img:
         assert img.size == (320, 240)
         assert img.format == "JPEG"
 
 
-def _red_marker_aspect(jpeg: bytes) -> float:
-    with Image.open(io.BytesIO(jpeg)) as img:
-        rgb = img.convert("RGB")
-        pixels = rgb.load()
-        xs: list[int] = []
-        ys: list[int] = []
-        for y in range(rgb.height):
-            for x in range(rgb.width):
-                r, g, b = pixels[x, y]
-                if r > 150 and g < 80 and b < 80:
-                    xs.append(x)
-                    ys.append(y)
-        assert xs and ys, "expected red marker in stub asset"
-        return (max(xs) - min(xs) + 1) / float(max(ys) - min(ys) + 1)
-
-
-def test_render_1280x720_no_distortion() -> None:
+def test_render_1280x720_is_landscape_no_crop() -> None:
     tz = ZoneInfo(DEFAULT_TIMEZONE)
     out = render_snapshot_jpeg(
-        when=datetime(2024, 6, 21, 12, 0, tzinfo=tz),
+        when=datetime(2026, 11, 20, 12, 0, tzinfo=tz),
         options={"picture": {"width": 1280, "height": 720}},
     )
     with Image.open(io.BytesIO(out)) as img:
         assert img.size == (1280, 720)
-    assert abs(_red_marker_aspect(out) - 1.0) < 0.08
+        assert img.format == "JPEG"
+    assert cover_crop_box(1280, 720, 1280, 720) == (0, 0, 1280, 720)
 
 
 def test_render_720x1280_cover_crops_landscape() -> None:
     tz = ZoneInfo(DEFAULT_TIMEZONE)
     out = render_snapshot_jpeg(
-        when=datetime(2024, 6, 21, 12, 0, tzinfo=tz),
+        when=datetime(2026, 11, 20, 12, 0, tzinfo=tz),
         options={"picture": {"width": 720, "height": 1280}},
     )
     with Image.open(io.BytesIO(out)) as img:
         assert img.size == (720, 1280)
+        assert img.format == "JPEG"
 
 
-def test_render_default_returns_landscape() -> None:
+def test_render_default_returns_seasonal_landscape() -> None:
     tz = ZoneInfo(DEFAULT_TIMEZONE)
-    out = render_snapshot_jpeg(when=datetime(2024, 6, 21, 12, 0, tzinfo=tz))
-    assert out == load_placeholder_jpeg(night=False)
+    # 21 June is meteorological summer; noon is daylight in Peraga.
+    when = datetime(2024, 6, 21, 12, 0, tzinfo=tz)
+    out = render_snapshot_jpeg(when=when)
+    assert out == load_placeholder_jpeg(night=False, season="summer")
     with Image.open(io.BytesIO(out)) as img:
         assert img.size == (1280, 720)
 
@@ -143,8 +162,17 @@ def test_choose_placeholder_switches_day_night() -> None:
     tz = ZoneInfo(DEFAULT_TIMEZONE)
     day = choose_placeholder_jpeg(when=datetime(2024, 6, 21, 12, 0, tzinfo=tz))
     night = choose_placeholder_jpeg(when=datetime(2024, 6, 21, 0, 30, tzinfo=tz))
-    assert day == load_placeholder_jpeg(night=False)
-    assert night == load_placeholder_jpeg(night=True)
+    assert day == load_placeholder_jpeg(night=False, season="summer")
+    assert night == load_placeholder_jpeg(night=True, season="summer")
+
+
+def test_choose_placeholder_uses_season() -> None:
+    tz = ZoneInfo(DEFAULT_TIMEZONE)
+    autumn = choose_placeholder_jpeg(when=datetime(2026, 11, 20, 12, 0, tzinfo=tz))
+    winter = choose_placeholder_jpeg(when=datetime(2026, 1, 10, 12, 0, tzinfo=tz))
+    assert autumn == load_placeholder_jpeg(night=False, season="autumn")
+    assert winter == load_placeholder_jpeg(night=False, season="winter")
+    assert autumn != winter
 
 
 @pytest.mark.asyncio
