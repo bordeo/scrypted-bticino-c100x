@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.21
+
+- fix: duplicate HomeKit doorbell notification per ring
+
 ## 0.1.20
 
 - Snapshots: eight seasonal 16:9 placeholders (`placeholder_{spring,summer,autumn,winter}_{day,night}.jpg` at 1280×720). Season follows the local meteorological calendar in Europe/Rome (Mar–May spring, Jun–Aug summer, Sep–Nov autumn, Dec–Feb winter); day/night still follows sunrise/sunset at Peraga. Cover-crop to any HAP size; no portrait/`_wide` pair and no single day/night files.

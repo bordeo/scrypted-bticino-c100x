@@ -300,7 +300,6 @@ class C100XDoorbell(
         if self.binaryState:
             return  # debounce inside RING_ACTIVE_SECONDS window
         self.binaryState = True
-        await self.onDeviceEvent(ScryptedInterface.BinarySensor.value, True)
         loop = asyncio.get_running_loop()
         if self._ring_reset:
             self._ring_reset.cancel()
@@ -311,8 +310,6 @@ class C100XDoorbell(
     async def _clear_ring(self) -> None:
         self._ring_reset = None
         self.binaryState = False
-        with contextlib.suppress(Exception):
-            await self.onDeviceEvent(ScryptedInterface.BinarySensor.value, False)
 
     # --- Camera / snapshots -----------------------------------------------
 
