@@ -246,3 +246,26 @@ async def test_orphan_end_monitoring_does_not_bump_generation() -> None:
     await sip.end_monitoring()
     assert sip._monitoring_gen == gen_before + 1
     assert sip._dialog is None
+
+
+@pytest.mark.asyncio
+async def test_ring_invite_logs_redacted_offer_and_cancel() -> None:
+    async def on_ring(event):
+        pass
+
+    sip = make_sip(on_ring)
+    logs: list[str] = []
+    sip.on_log = logs.append
+    real_sleep = asyncio.sleep
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr("c100x.sip.asyncio.sleep", lambda s: real_sleep(0))
+        await feed(sip, invite("call-ring"))
+        await feed(sip, invite("call-ring"))  # retransmit logs once
+        await real_sleep(0.01)
+    assert len(logs) == 1 and logs[0].startswith("Ring INVITE ")
+    assert "inline:" not in logs[0] or "<redacted>" in logs[0]
+    assert sip.ring_call_age() is not None
+    cancel = invite("call-ring").replace(b"INVITE sip:", b"CANCEL sip:", 1)
+    await feed(sip, cancel)
+    assert sip.ring_call_age() is None
+    assert "ended by CANCEL" in logs[-1]

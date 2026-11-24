@@ -10,6 +10,7 @@ import logging
 import secrets
 import socket
 import ssl
+import time
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass, field
 from email.utils import formatdate
@@ -28,6 +29,7 @@ from .const import (
     SIP_USER_AGENT,
 )
 from .models import SipAccount
+from .sdp import redact_sdp
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -243,6 +245,10 @@ class SipClient:
         self._ca_path = ca_path
         self._on_ring = on_ring
         self.on_call_end = on_call_end
+        # Field diagnosis (0.1.22): plugin console printer for ring-call events.
+        self.on_log: Callable[[str], None] | None = None
+        # Ring INVITE call-id -> monotonic receive time, until CANCEL/BYE.
+        self._ring_calls: dict[str, float] = {}
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._read_task: asyncio.Task | None = None
@@ -755,6 +761,7 @@ class SipClient:
             if expected_gateway not in message.headers.get("from", "").casefold():
                 await self._respond(message, 486, "Busy Here")
                 return
+            self._log_ring_invite(message)
             await self._on_ring(
                 {
                     "call_id": message.headers.get("call-id", ""),
@@ -766,12 +773,66 @@ class SipClient:
             task.add_done_callback(self._background_tasks.discard)
         elif message.method == "BYE":
             await self._respond(message, 200, "OK")
+            self._log_ring_end(message)
             if self._dialog and message.headers.get("call-id") == self._dialog.call_id:
                 self._dialog = None
                 if self.on_call_end:
                     await self.on_call_end()
         elif message.method in ("CANCEL", "OPTIONS", "MESSAGE"):
             await self._respond(message, 200, "OK")
+            if message.method == "CANCEL":
+                self._log_ring_end(message)
+
+    def ring_call_age(self) -> float | None:
+        """Seconds since the newest doorbell call INVITE that has not ended yet.
+
+        The door answers a monitoring INVITE with 486 while its ring call is
+        still being offered (field logs 23-24 Nov 2026). Calls older than 180 s
+        are treated as over even without a CANCEL/BYE.
+        """
+        now = time.monotonic()
+        for call_id, started in list(self._ring_calls.items()):
+            if now - started > 180:
+                self._ring_calls.pop(call_id, None)
+        if not self._ring_calls:
+            return None
+        return now - max(self._ring_calls.values())
+
+    def _emit(self, text: str) -> None:
+        _LOGGER.warning("%s", text)
+        if self.on_log:
+            with contextlib.suppress(Exception):
+                self.on_log(text)
+
+    def _log_ring_invite(self, message: SipMessage) -> None:
+        call_id = message.headers.get("call-id", "")
+        if call_id in self._ring_calls:
+            return
+        self._ring_calls[call_id] = time.monotonic()
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        tag = hashlib.sha1(call_id.encode()).hexdigest()[:8]
+        details = []
+        for name in ("content-type", "allow", "supported", "require", "user-agent"):
+            if value := message.headers.get(name):
+                details.append(f"{name}={value}")
+        text = f"Ring INVITE {stamp} call={tag} " + (" ".join(details) or "(no extra headers)")
+        if message.body:
+            text += "\nRing INVITE SDP offer (redacted):\n" + redact_sdp(message.body).rstrip()
+        else:
+            text += "\nRing INVITE carried no SDP body"
+        self._emit(text)
+
+    def _log_ring_end(self, message: SipMessage) -> None:
+        call_id = message.headers.get("call-id", "")
+        started = self._ring_calls.pop(call_id, None)
+        if started is None:
+            return
+        tag = hashlib.sha1(call_id.encode()).hexdigest()[:8]
+        stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        self._emit(
+            f"Ring call {tag} ended by {message.method} {stamp} "
+            f"after {time.monotonic() - started:.1f}s"
+        )
 
     async def _delayed_busy(self, message: SipMessage) -> None:
         await asyncio.sleep(2)

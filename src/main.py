@@ -527,7 +527,16 @@ class C100XDoorbell(
                             now = asyncio.get_running_loop().time()
                             if not busy or session.closed or now >= deadline:
                                 raise
-                            self.print("Door busy (486); retrying monitoring call")
+                            ring_age_fn = getattr(sip, "ring_call_age", None)
+                            ring_age = ring_age_fn() if callable(ring_age_fn) else None
+                            if ring_age is not None:
+                                self.print(
+                                    "Door busy (486) while its doorbell call is still "
+                                    f"ringing ({ring_age:.0f}s since ring INVITE); "
+                                    "retrying monitoring call"
+                                )
+                            else:
+                                self.print("Door busy (486); retrying monitoring call")
                             await asyncio.sleep(MONITOR_BUSY_RETRY_INTERVAL)
                             if session.closed:
                                 return
@@ -1325,6 +1334,7 @@ class C100XPlugin(
             str(material / "ca.crt"),
             self._on_ring,
         )
+        sip.on_log = self._ring_log
         await sip.connect()
         self.sip = sip
         self._supervise_task = asyncio.create_task(self._supervise(account))
@@ -1397,6 +1407,12 @@ class C100XPlugin(
             _json_set(self.storage, "ca_pem", bundle.ca_pem)
         return account
 
+    def _ring_log(self, text: str) -> None:
+        """Mirror ring-call SIP diagnostics into the doorbell device console."""
+        device = self.device
+        if device is not None:
+            device.print(text)
+
     async def _on_ring(self, event: dict[str, Any]) -> None:
         device = self.device or await self.getDevice("doorbell")
         if device:
@@ -1426,6 +1442,7 @@ class C100XPlugin(
                         str(material / "ca.crt"),
                         self._on_ring,
                     )
+                    sip.on_log = self._ring_log
                     await sip.connect()
                     self.sip = sip
                     self.print("SIP re-registered")

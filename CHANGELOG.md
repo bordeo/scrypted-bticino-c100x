@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.1.22
+
+- Diagnostics for HomeKit live view during a doorbell ring: the door answers the monitoring INVITE with `486 Busy Here` while its ring call is still being offered (24 Nov 2026 15:41 Europe/Rome; 23 Nov 10:41). The plugin now prints the ring INVITE (UTC time, hashed call id, Allow/Supported/Require/User-Agent, SDP offer with `a=crypto` keys redacted) and when the ring call ends (CANCEL/BYE, duration) to the doorbell console, and labels 486 retries that happen during a ring. No SIP behaviour change; groundwork for answering the ring call from HomeKit.
+
 ## 0.1.21
 
 - fix: duplicate HomeKit doorbell notification per ring
