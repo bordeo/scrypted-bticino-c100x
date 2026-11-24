@@ -117,7 +117,7 @@ def make_sip(on_ring):
     sip = SipClient(account, "c", "k", "ca", on_ring)
     sip.responses = []
 
-    async def respond(msg, status, reason):
+    async def respond(msg, status, reason, **kwargs):
         sip.responses.append(status)
 
     sip._respond = respond
@@ -130,20 +130,22 @@ async def feed(sip, raw: bytes):
 
 
 @pytest.mark.asyncio
-async def test_invite_from_gateway_replies_180_then_486() -> None:
+async def test_invite_from_gateway_holds_180_then_486_after_hold() -> None:
     rings = []
 
     async def on_ring(event):
         rings.append(event)
 
     sip = make_sip(on_ring)
-    real_sleep = asyncio.sleep
     with pytest.MonkeyPatch.context() as mp:
-        mp.setattr("c100x.sip.asyncio.sleep", lambda s: real_sleep(0))
+        mp.setattr("c100x.sip.RING_HOLD_SECONDS", 0.01)
         await feed(sip, invite("call-1"))
-        await real_sleep(0.01)
+        assert sip.responses == [180]
+        assert sip.pending_ring() == "call-1"
+        await asyncio.sleep(0.05)
     assert rings == [{"call_id": "call-1"}]
     assert sip.responses == [180, 486]
+    assert sip.pending_ring() is None
     assert RING_DECLINE_DELAY_SECONDS == 2
 
 

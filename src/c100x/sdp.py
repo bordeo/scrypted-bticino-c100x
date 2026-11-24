@@ -232,7 +232,12 @@ def parse_answer(value: bytes | str, offer: MonitoringOffer) -> NegotiatedSessio
                 key = base64.b64decode(key_value, validate=True)
             except ValueError as err:
                 raise SdpError("Invalid SRTP key") from err
-            current["crypto"] = CryptoAttribute(int(tag_and_rest[0]), tag_and_rest[1], key)
+            candidate = CryptoAttribute(int(tag_and_rest[0]), tag_and_rest[1], key)
+            # An offer can list several suites (ring INVITE: 4); keep the first
+            # one we support instead of whichever happens to come last.
+            existing = current["crypto"]
+            if existing is None or existing.suite != SRTP_SUITE:
+                current["crypto"] = candidate
 
     parsed: dict[str, MediaDescription] = {}
     for section in sections:
@@ -275,6 +280,76 @@ def parse_answer(value: bytes | str, offer: MonitoringOffer) -> NegotiatedSessio
     if audio is not None and select_audio_codec(audio) is None:
         raise SdpError("The external unit selected an unsupported audio codec")
     return NegotiatedSession(offer=offer, audio=audio, video=video)
+
+
+def build_ring_answer(
+    door_offer: bytes | str,
+    door: NegotiatedSession,
+    local: MonitoringOffer,
+    *,
+    audio_rtcp_port: int | None = None,
+    video_rtcp_port: int | None = None,
+) -> str:
+    """Build our 200 OK SDP for the door's ring INVITE offer.
+
+    Mirrors the offer's m-line order, echoes the door's payload types and SDES
+    tags, and uses ``local``'s ports/keys. Video is recvonly; audio is
+    sendrecv with only the codec we will actually send (plus DTMF if offered).
+    """
+    text = door_offer.decode("utf-8", errors="replace") if isinstance(door_offer, bytes) else door_offer
+    kinds = [line[2:].split(None, 1)[0] for line in text.replace("\r\n", "\n").split("\n") if line.startswith("m=")]
+    address = local.address
+    session_id = secrets.randbits(63)
+    lines = [
+        "v=0",
+        f"o=- {session_id} {session_id} IN IP4 {address}",
+        "s=Talk",
+        f"c=IN IP4 {address}",
+        "t=0 0",
+    ]
+    for kind in kinds:
+        if kind == "audio":
+            media = door.audio
+            codec = select_audio_codec(media)
+            if media is None or codec is None or media.crypto is None:
+                lines.append("m=audio 0 RTP/SAVP 0")
+                continue
+            dtmf = next(
+                (
+                    item
+                    for item in media.codecs
+                    if item.name.casefold() == "telephone-event" and item.clock_rate == codec.clock_rate
+                ),
+                None,
+            )
+            payloads = [codec] + ([dtmf] if dtmf else [])
+            port = local.advertised_audio_port
+            lines.append(f"m=audio {port} RTP/SAVP " + " ".join(str(c.payload_type) for c in payloads))
+            lines.append(f"a=rtcp:{audio_rtcp_port or port + 1} IN IP4 {address}")
+            for item in payloads:
+                channels = f"/{item.channels}" if item.channels != 1 else ""
+                lines.append(f"a=rtpmap:{item.payload_type} {item.name}/{item.clock_rate}{channels}")
+                if item.fmtp:
+                    lines.append(f"a=fmtp:{item.payload_type} {item.fmtp}")
+            lines.append("a=sendrecv")
+            lines.append(f"a=crypto:{media.crypto.tag} {SRTP_SUITE} inline:{local.audio_crypto.inline}")
+        elif kind == "video":
+            media = door.video
+            codec = media.codec({"h264"}) if media else None
+            if media is None or codec is None or media.crypto is None:
+                lines.append("m=video 0 RTP/SAVP 96")
+                continue
+            port = local.advertised_video_port
+            lines.append(f"m=video {port} RTP/SAVP {codec.payload_type}")
+            lines.append(f"a=rtcp:{video_rtcp_port or port + 1} IN IP4 {address}")
+            lines.append(f"a=rtpmap:{codec.payload_type} H264/{codec.clock_rate}")
+            if codec.fmtp:
+                lines.append(f"a=fmtp:{codec.payload_type} {codec.fmtp}")
+            lines.append("a=recvonly")
+            lines.append(f"a=crypto:{media.crypto.tag} {SRTP_SUITE} inline:{local.video_crypto.inline}")
+        else:
+            lines.append(f"m={kind} 0 RTP/AVP 0")
+    return "\r\n".join(lines) + "\r\n"
 
 
 def build_receive_sdp(session: NegotiatedSession, *, include_audio: bool = True) -> str:

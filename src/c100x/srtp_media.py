@@ -32,8 +32,11 @@ from .const import RTP_COUNTER_LOG_INTERVAL, RTP_COUNTER_LOG_WINDOW
 from .g711 import encode_g711, silence_frame
 from .sdp import (
     Codec,
+    MonitoringOffer,
     NegotiatedSession,
+    SdpError,
     build_monitoring_offer,
+    build_ring_answer,
     explain_answer_audio,
     format_negotiated_audio,
     parse_answer,
@@ -689,7 +692,26 @@ class SrtpMediaSession:
             # not occupy the door's single monitoring slot.
             self._ensure_not_discarded()
             try:
-                answer = await self.sip.start_monitoring(offer.sdp)
+                ring_call = self._pending_ring()
+                if ring_call is not None:
+                    # The door answers monitoring INVITEs with 486 while its
+                    # doorbell call rings (field 24 Nov 2026): take that call.
+                    try:
+                        answer = await self._answer_ring(
+                            ring_call, offer, mappings[1][1], mappings[3][1]
+                        )
+                    except SipError as ring_err:
+                        # Nothing answered (CANCELled meanwhile / unusable offer):
+                        # keep today's monitoring path (486 retries until free).
+                        if ring_err.dialog is not None or self.sip._dialog is not None:
+                            raise
+                        _LOGGER.warning("Ring answer skipped: %s", ring_err)
+                        if self.on_log:
+                            with contextlib.suppress(Exception):
+                                self.on_log(f"Ring answer skipped: {ring_err}")
+                        answer = await self.sip.start_monitoring(offer.sdp)
+                else:
+                    answer = await self.sip.start_monitoring(offer.sdp)
             except SipError as err:
                 # Only BYE a dialog this attempt installed (ACK-after-200).
                 # Never snapshot sip._dialog — a replacement may already own it.
@@ -756,6 +778,35 @@ class SrtpMediaSession:
                 with contextlib.suppress(Exception):
                     await self.sip.end_monitoring(owned_dialog)
             raise
+
+    def _pending_ring(self) -> str | None:
+        pending = getattr(self.sip, "pending_ring", None)
+        return pending() if callable(pending) else None
+
+    async def _answer_ring(
+        self, call_id: str, offer: MonitoringOffer, audio_rtcp: int, video_rtcp: int
+    ) -> bytes:
+        door_offer = self.sip.ring_offer(call_id)
+        if not door_offer:
+            raise SipError("Doorbell call carried no SDP offer")
+        try:
+            door = parse_answer(door_offer, offer)
+            answer_sdp = build_ring_answer(
+                door_offer,
+                door,
+                offer,
+                audio_rtcp_port=audio_rtcp,
+                video_rtcp_port=video_rtcp,
+            )
+        except SdpError as err:
+            # Leave the call ringing for the indoor unit / app; fall back.
+            raise SipError(f"Doorbell call offer unusable: {err}") from err
+        msg = "Answering the ringing doorbell call for HomeKit live view"
+        _LOGGER.warning("%s", msg)
+        if self.on_log:
+            with contextlib.suppress(Exception):
+                self.on_log(msg)
+        return await self.sip.answer_ring(call_id, answer_sdp)
 
     async def end(self) -> None:
         await self._teardown(send_bye=True, discard=True)

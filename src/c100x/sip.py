@@ -27,6 +27,9 @@ from .const import (
     SIP_REREGISTER_SECONDS,
     SIP_SERVER,
     SIP_USER_AGENT,
+    RING_ACK_TIMEOUT_SECONDS,
+    RING_ANSWER_MAX_AGE_SECONDS,
+    RING_HOLD_SECONDS,
 )
 from .models import SipAccount
 from .sdp import redact_sdp
@@ -161,7 +164,8 @@ class SipFramer:
                     name, value = line.split(":", 1)
                     key = name.lower().strip()
                     clean_value = value.strip()
-                    if key == "record-route" and key in headers:
+                    # Keep every Via / Record-Route (order matters for responses).
+                    if key in ("record-route", "via") and key in headers:
                         headers[key] = f"{headers[key]}, {clean_value}"
                     else:
                         headers[key] = clean_value
@@ -249,6 +253,10 @@ class SipClient:
         self.on_log: Callable[[str], None] | None = None
         # Ring INVITE call-id -> monotonic receive time, until CANCEL/BYE.
         self._ring_calls: dict[str, float] = {}
+        # Ring INVITEs still awaiting our final response (call-id -> request).
+        self._ring_invites: dict[str, SipMessage] = {}
+        self._ring_to_tags: dict[str, str] = {}
+        self._ack_waiters: dict[str, asyncio.Future[SipMessage]] = {}
         self._reader: asyncio.StreamReader | None = None
         self._writer: asyncio.StreamWriter | None = None
         self._read_task: asyncio.Task | None = None
@@ -761,16 +769,25 @@ class SipClient:
             if expected_gateway not in message.headers.get("from", "").casefold():
                 await self._respond(message, 486, "Busy Here")
                 return
+            call_id = message.headers.get("call-id", "")
+            if self._dialog is not None and self._dialog.call_id == call_id:
+                return  # retransmit of a ring call we already answered
+            retransmit = call_id in self._ring_invites
             self._log_ring_invite(message)
-            await self._on_ring(
-                {
-                    "call_id": message.headers.get("call-id", ""),
-                }
-            )
-            await self._respond(message, 180, "Ringing")
-            task = asyncio.create_task(self._delayed_busy(message))
-            self._background_tasks.add(task)
-            task.add_done_callback(self._background_tasks.discard)
+            await self._on_ring({"call_id": call_id})
+            if not retransmit:
+                self._ring_invites[call_id] = message
+                self._ring_to_tags[call_id] = secrets.token_hex(8)
+                task = asyncio.create_task(self._ring_hold_expiry(call_id))
+                self._background_tasks.add(task)
+                task.add_done_callback(self._background_tasks.discard)
+            # Stay in 180 Ringing (no early decline) so a HomeKit live view
+            # started during the ring can answer this call (0.1.23).
+            await self._respond(message, 180, "Ringing", to_tag=self._ring_to_tags.get(call_id))
+        elif message.method == "ACK":
+            waiter = self._ack_waiters.get(message.headers.get("call-id", ""))
+            if waiter is not None and not waiter.done():
+                waiter.set_result(message)
         elif message.method == "BYE":
             await self._respond(message, 200, "OK")
             self._log_ring_end(message)
@@ -781,6 +798,11 @@ class SipClient:
         elif message.method in ("CANCEL", "OPTIONS", "MESSAGE"):
             await self._respond(message, 200, "OK")
             if message.method == "CANCEL":
+                call_id = message.headers.get("call-id", "")
+                pending = self._ring_invites.pop(call_id, None)
+                to_tag = self._ring_to_tags.pop(call_id, None)
+                if pending is not None:
+                    await self._respond(pending, 487, "Request Terminated", to_tag=to_tag)
                 self._log_ring_end(message)
 
     def ring_call_age(self) -> float | None:
@@ -834,18 +856,117 @@ class SipClient:
             f"after {time.monotonic() - started:.1f}s"
         )
 
-    async def _delayed_busy(self, message: SipMessage) -> None:
-        await asyncio.sleep(2)
-        await self._respond(message, 486, "Busy Here")
+    async def _ring_hold_expiry(self, call_id: str) -> None:
+        await asyncio.sleep(RING_HOLD_SECONDS)
+        pending = self._ring_invites.pop(call_id, None)
+        to_tag = self._ring_to_tags.pop(call_id, None)
+        if pending is not None:
+            await self._respond(pending, 486, "Busy Here", to_tag=to_tag)
 
-    async def _respond(self, request: SipMessage, status: int, reason: str) -> None:
+    def pending_ring(self) -> str | None:
+        """Call-ID of the newest unanswered doorbell call HomeKit may answer."""
+        now = time.monotonic()
+        best: tuple[float, str] | None = None
+        for call_id in self._ring_invites:
+            started = self._ring_calls.get(call_id)
+            if started is None or now - started > RING_ANSWER_MAX_AGE_SECONDS:
+                continue
+            if best is None or started > best[0]:
+                best = (started, call_id)
+        return best[1] if best else None
+
+    def ring_offer(self, call_id: str) -> bytes | None:
+        message = self._ring_invites.get(call_id)
+        return message.body if message is not None else None
+
+    async def answer_ring(self, call_id: str, answer_sdp: str) -> bytes:
+        """Answer a pending doorbell call with ``answer_sdp``; return the door's offer.
+
+        Installs the call as the active dialog (BYE via ``end_monitoring``).
+        On missing ACK or cancellation raises ``SipError`` with ``dialog`` set
+        so the caller hangs up the call it answered.
+        """
+        if self._dialog is not None:
+            raise SipError("A monitoring dialog is already active")
+        message = self._ring_invites.pop(call_id, None)
+        to_tag = self._ring_to_tags.pop(call_id, None)
+        if message is None or to_tag is None:
+            raise SipError("Doorbell call is no longer ringing")
+        start_gen = self._monitoring_gen
+        local_uri = _first_uri(message.headers.get("to", "")) or (
+            f"sip:{self.account.username}@{self.account.domain}"
+        )
+        remote_target = _first_uri(message.headers.get("contact", "")) or (
+            f"sip:c100x@{self.account.domain}"
+        )
+        routes = tuple(_split_header_values(message.headers.get("record-route", "")))
+        dialog = SipDialog(
+            call_id=call_id,
+            local_uri=local_uri,
+            remote_uri=_first_uri(message.headers.get("from", "")) or remote_target,
+            local_tag=to_tag,
+            remote_to=message.headers.get("from", ""),
+            remote_target=remote_target,
+            route_set=routes,
+            local_sequence=secrets.randbelow(9999) + 1,
+        )
+        loop = asyncio.get_running_loop()
+        waiter: asyncio.Future[SipMessage] = loop.create_future()
+        self._ack_waiters[call_id] = waiter
+        self._dialog = dialog
+        try:
+            await self._respond(
+                message,
+                200,
+                "OK",
+                to_tag=to_tag,
+                body=answer_sdp.encode(),
+                content_type="application/sdp",
+                contact=True,
+            )
+            try:
+                await asyncio.wait_for(waiter, timeout=RING_ACK_TIMEOUT_SECONDS)
+            except asyncio.TimeoutError as err:
+                if self._dialog is dialog:
+                    self._dialog = None
+                raise SipError("Door did not ACK the answered ring call", dialog=dialog) from err
+        finally:
+            self._ack_waiters.pop(call_id, None)
+        if start_gen != self._monitoring_gen or self._dialog is not dialog:
+            if self._dialog is dialog:
+                self._dialog = None
+            raise SipError("Ring answer was cancelled", dialog=dialog)
+        return message.body
+
+    async def _respond(
+        self,
+        request: SipMessage,
+        status: int,
+        reason: str,
+        *,
+        to_tag: str | None = None,
+        body: bytes = b"",
+        content_type: str | None = None,
+        contact: bool = False,
+    ) -> None:
         headers = []
         for name in ("via", "from", "to", "call-id", "cseq"):
             if value := request.headers.get(name):
-                label = "Call-ID" if name == "call-id" else name.title()
+                label = {"call-id": "Call-ID", "cseq": "CSeq"}.get(name, name.title())
+                if name == "to" and to_tag and ";tag=" not in value.casefold():
+                    value = f"{value};tag={to_tag}"
                 headers.append(f"{label}: {value}")
-        headers.extend([f"User-Agent: {SIP_USER_AGENT}", "Content-Length: 0"])
+        if 100 < status < 300 and (record_route := request.headers.get("record-route")):
+            headers.append(f"Record-Route: {record_route}")
+        if contact:
+            headers.append(
+                f"Contact: <sip:{self.account.username}@{self.account.domain};transport=tls>"
+            )
+        if content_type:
+            headers.append(f"Content-Type: {content_type}")
+        headers.extend([f"User-Agent: {SIP_USER_AGENT}", f"Content-Length: {len(body)}"])
         raw = f"SIP/2.0 {status} {reason}\r\n" + "\r\n".join(headers) + "\r\n\r\n"
         if self._writer:
-            self._writer.write(raw.encode())
-            await self._writer.drain()
+            async with self._send_lock:
+                self._writer.write(raw.encode() + body)
+                await self._writer.drain()

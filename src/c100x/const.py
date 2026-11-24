@@ -78,7 +78,15 @@ MEDIA_IDLE_SECONDS = 300
 # Log door-side RTP rx/tx counters every N seconds for the first M seconds.
 RTP_COUNTER_LOG_INTERVAL = 5.0
 RTP_COUNTER_LOG_WINDOW = 30.0
-RING_DECLINE_DELAY_SECONDS = 2
+RING_DECLINE_DELAY_SECONDS = 2  # legacy (<=0.1.22); no longer used
+# 0.1.23: keep the doorbell call leg in 180 Ringing so HomeKit can answer it.
+# The cloud CANCELs our leg when another device answers (field: 29.6 s).
+# Backstop: decline with 486 if no CANCEL arrived by then.
+RING_HOLD_SECONDS = 60
+# Only answer a ring call this young from HomeKit live view.
+RING_ANSWER_MAX_AGE_SECONDS = 45
+# Wait for the door's ACK after our 200 OK before giving up (and BYE).
+RING_ACK_TIMEOUT_SECONDS = 5
 
 # A 486 on a monitoring INVITE means the door already streams to another client
 # (HA keeps its call ~10 s after the last viewer). Retry briefly, within

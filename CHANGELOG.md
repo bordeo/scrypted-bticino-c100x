@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.1.23
+
+- HomeKit live view during a doorbell ring now **answers the ringing doorbell call** (200 OK with our SDES-SRTP SDP mirroring the door's offer: Speex/8000 + telephone-event, H.264 recvonly, the offer's crypto tags) instead of placing a monitoring INVITE, which the door rejects with `486 Busy Here` while it rings. Hang-up on HomeKit stop is a normal BYE on that dialog. Without a pending ring (or once it was CANCELled), behaviour is unchanged.
+- Tradeoff: answering takes the call; the cloud then CANCELs the other legs (Door Entry app, likely the indoor unit's ring). This only happens when someone opens the live view in Casa within 45 s of a ring.
+- The doorbell call leg now stays in `180 Ringing` (with a To tag) until CANCEL, answer, or a 60 s backstop `486`, instead of a 2 s `486`. Responses carry every `Via` (the framer used to keep only the last one) and `Record-Route`; CANCEL is answered `487` on the INVITE.
+- SDP parsing keeps the first `AES_CM_128_HMAC_SHA1_80` crypto when an offer lists several suites.
+
 ## 0.1.22
 
 - Diagnostics for HomeKit live view during a doorbell ring: the door answers the monitoring INVITE with `486 Busy Here` while its ring call is still being offered (24 Nov 2026 15:41 Europe/Rome; 23 Nov 10:41). The plugin now prints the ring INVITE (UTC time, hashed call id, Allow/Supported/Require/User-Agent, SDP offer with `a=crypto` keys redacted) and when the ring call ends (CANCEL/BYE, duration) to the doorbell console, and labels 486 retries that happen during a ring. No SIP behaviour change; groundwork for answering the ring call from HomeKit.
