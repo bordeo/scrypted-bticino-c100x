@@ -75,9 +75,13 @@ STUN_XOR_MAPPED_ADDRESS = 0x0020
 # RTP flows. 30 s killed live views (~35 s TimeoutError). Prefer GET_PARAMETER
 # keepalives + RTP activity; this is the backstop only.
 MEDIA_IDLE_SECONDS = 300
-# Log door-side RTP rx/tx counters every N seconds for the first M seconds.
+# Log door-side RTP rx/tx counters every N seconds for the first M seconds
+# (0.1.24: 120 s so a whole ring conversation is covered).
 RTP_COUNTER_LOG_INTERVAL = 5.0
-RTP_COUNTER_LOG_WINDOW = 30.0
+RTP_COUNTER_LOG_WINDOW = 120.0
+# Streaming Speex uplink: canned silence is only a fallback after this long
+# without any uplink packet (encoder starting, stalled, or dead).
+SPEEX_FALLBACK_AFTER_S = 0.15
 RING_DECLINE_DELAY_SECONDS = 2  # legacy (<=0.1.22); no longer used
 # 0.1.23: keep the doorbell call leg in 180 Ringing so HomeKit can answer it.
 # The cloud CANCELs our leg when another device answers (field: 29.6 s).

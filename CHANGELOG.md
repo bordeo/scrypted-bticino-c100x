@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.1.24
+
+- **Fix: the door never heard HomeKit talkback (Speex uplink).** On 5 Dec 2026 (16:44 Europe/Rome) the iPhone's return audio reached the plugin and ffmpeg decoded it, but `tx_pkts` stalled (+48 in 5 s) and then burst (+457 in 5 s). Cause: the Speex encoder was a request/response loop (write one 20 ms frame, wait 80 ms for a payload, `clear()` the pending one) around an ffmpeg process that, with default stdin probing, buffered ~3.2 s before emitting anything (measured: 137 of 300 frames out, lag 3.2 s), so almost every voice frame timed out or was discarded.
+- The encoder is now **streaming**: one ffmpeg process per call, input `-probesize 32 -analyzeduration 0`, one 20 ms frame written every 20 ms (mic PCM when talkback is armed and a frame is queued, otherwise zeros), and every RTP payload ffmpeg emits is SRTP-sent immediately. No per-frame wait, no `clear()`, no dropped-on-timeout frames. Measured: 294 of 300 frames out, lag avg ~103 ms / max ~145 ms.
+- Canned Speex silence is now only a fallback: sent when nothing went out for more than 150 ms (encoder starting, stalled or dead). The old gap-fill/in-flight-encode bookkeeping for Speex is gone; G.711/Opus behaviour is unchanged.
+- Logging: `RTP audio counters` lines now run for the first 120 s (was 30 s) and add `tx_last5s=` (expect ~250), `mic_frames=` and the encoder's `frames_in/payloads_out/dropped/lag_ms_avg/lag_ms_max`. The `silence warm-up timed out` warning is gone.
+- Tests: `tests/test_speex_streaming.py` asserts >= 95 % of frames leave real ffmpeg with lag < 200 ms (fails with 0/300 at 3.2 s lag if the probe flags are removed), ~50 pps end to end with and without mic, pump cadence, and the fallback rule.
+
 ## 0.1.23
 
 - HomeKit live view during a doorbell ring now **answers the ringing doorbell call** (200 OK with our SDES-SRTP SDP mirroring the door's offer: Speex/8000 + telephone-event, H.264 recvonly, the offer's crypto tags) instead of placing a monitoring INVITE, which the door rejects with `486 Busy Here` while it rings. Hang-up on HomeKit stop is a normal BYE on that dialog. Without a pending ring (or once it was CANCELled), behaviour is unchanged.

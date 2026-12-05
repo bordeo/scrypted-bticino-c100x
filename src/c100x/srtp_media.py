@@ -28,7 +28,11 @@ from .audio_codec import (
     speex_silence_frame,
     talkback_format_for,
 )
-from .const import RTP_COUNTER_LOG_INTERVAL, RTP_COUNTER_LOG_WINDOW
+from .const import (
+    RTP_COUNTER_LOG_INTERVAL,
+    RTP_COUNTER_LOG_WINDOW,
+    SPEEX_FALLBACK_AFTER_S,
+)
 from .g711 import encode_g711, silence_frame
 from .sdp import (
     Codec,
@@ -205,8 +209,7 @@ class _MediaRtpProtocol(asyncio.DatagramProtocol):
         self._opus: OpusEncoder | None = None
         self._speex: SpeexFfmpegEncoder | None = None
         self._speex_pending = False
-        self._speex_chain: asyncio.Task[None] | None = None
-        self._speex_epoch = 0
+        self._speex_pump_task: asyncio.Task[None] | None = None
         self._remote: tuple[str, int] | None = None
         self._talkback = False
         self._pcm = bytearray()
@@ -220,6 +223,7 @@ class _MediaRtpProtocol(asyncio.DatagramProtocol):
         self._last_tx_mono = 0.0
         # When mic PCM was last accepted (before Speex async encode finishes).
         self._mic_queued_mono = 0.0
+        self._mic_frames_encoded = 0
         self.rx_packets = 0
         self.rx_bytes = 0
         self.tx_packets = 0
@@ -235,37 +239,36 @@ class _MediaRtpProtocol(asyncio.DatagramProtocol):
             return 999.0
         return (time.monotonic() if now is None else now) - self._last_tx_mono
 
+    @property
+    def speex_streaming(self) -> bool:
+        """True while the streaming Speex encoder owns the uplink cadence."""
+        task = self._speex_pump_task
+        return (
+            self._speex is not None
+            and self._speex.running
+            and task is not None
+            and not task.done()
+        )
+
     def needs_uplink_gap_fill(
         self,
         *,
         gap_fill_after: float = 0.018,
-        encode_budget: float = 0.1,
         now: float | None = None,
     ) -> bool:
-        """Return True when keepalive should inject silence this tick.
+        """Return True when keepalive should inject canned silence this tick.
 
-        Speex mic frames only update ``_last_tx_mono`` after async encode, so a
-        naive 18 ms TX-gap check would inject canned silence into healthy
-        talkback. Hold off briefly while PCM was just queued or Speex encode is
-        in flight — but cap that hold by **TX stall** (``encode_budget``), not
-        mic-accept age. Otherwise continuous HomeKit PCM would refresh
-        ``_mic_queued_mono`` forever and a stuck Speex chain would freeze TX.
+        Streaming Speex: the encoder emits one payload per 20 ms (mic or zeros),
+        so canned silence is only a fallback when nothing was sent for more than
+        ``SPEEX_FALLBACK_AFTER_S`` (encoder starting, stalled, or dead).
+        Other codecs: inject when TX is idle for ``gap_fill_after`` (and always
+        when talkback is off).
         """
         now = time.monotonic() if now is None else now
         tx_gap = self.tx_gap_seconds(now)
-        if tx_gap < gap_fill_after:
-            return False
-        if not self._talkback:
-            return True
-        mic_age = (
-            now - self._mic_queued_mono if self._mic_queued_mono > 0.0 else 999.0
-        )
-        inflight = self._speex_chain is not None and not self._speex_chain.done()
-        # Healthy Speex path: TX may lag encode by tens of ms — don't inject yet.
-        if tx_gap < encode_budget and (inflight or mic_age < gap_fill_after):
-            return False
-        # TX stalled beyond encode budget (or no mic activity) → force silence.
-        return True
+        if self.speex_streaming:
+            return tx_gap >= SPEEX_FALLBACK_AFTER_S
+        return tx_gap >= gap_fill_after
 
     def connection_made(self, transport: asyncio.BaseTransport) -> None:
         self.transport = transport  # type: ignore[assignment]
@@ -329,8 +332,9 @@ class _MediaRtpProtocol(asyncio.DatagramProtocol):
             ffmpeg_path=path,
             sample_rate=self._codec.clock_rate or 8000,
             payload_type=self._codec.payload_type,
+            on_payload=self._on_speex_payload,
         )
-        # Assign before await so protocol close()/teardown during warm-up sees it.
+        # Assign before await so protocol close()/teardown during start sees it.
         self._speex = encoder
         try:
             await encoder.start()
@@ -346,6 +350,47 @@ class _MediaRtpProtocol(asyncio.DatagramProtocol):
             self._speex_pending = False
             return
         self._speex_pending = False
+        self._speex_pump_task = asyncio.create_task(self._speex_pump())
+
+    def _on_speex_payload(self, payload: bytes) -> None:
+        """Send each encoded Speex frame as soon as ffmpeg emits it."""
+        if self._codec is None:
+            return
+        samples = self._fmt.frame_samples if self._fmt else 160
+        with contextlib.suppress(ValueError, pylibsrtp.Error, OSError):
+            self._send_payload(payload, samples=samples)
+
+    async def _speex_pump(self) -> None:
+        """Feed the encoder one frame every 20 ms for the whole call.
+
+        Mic PCM when talkback is armed and a frame is queued, otherwise zeros, so
+        the encoder produces a continuous 50 pps stream (door needs steady TX).
+        """
+        speex = self._speex
+        fmt = self._fmt
+        if speex is None or fmt is None:
+            return
+        frame_bytes = fmt.frame_bytes
+        silence = b"\x00" * frame_bytes
+        interval = fmt.frame_ms / 1000.0
+        next_at = time.monotonic()
+        try:
+            while self._speex is speex and speex.running:
+                if self._talkback and len(self._pcm) >= frame_bytes:
+                    frame = bytes(self._pcm[:frame_bytes])
+                    del self._pcm[:frame_bytes]
+                    self._mic_frames_encoded += 1
+                else:
+                    frame = silence
+                speex.write_frame(frame)
+                next_at += interval
+                delay = next_at - time.monotonic()
+                if delay < -0.25:
+                    next_at = time.monotonic()  # event loop stalled: resync
+                    delay = 0.0
+                await asyncio.sleep(max(0.0, delay))
+        except asyncio.CancelledError:
+            raise
 
     def prime_remote(self) -> None:
         if self.transport is not None and self._remote is not None:
@@ -374,10 +419,6 @@ class _MediaRtpProtocol(asyncio.DatagramProtocol):
         if not enabled:
             self._pcm.clear()
             self._mic_queued_mono = 0.0
-            self._speex_epoch += 1
-            chain, self._speex_chain = self._speex_chain, None
-            if chain is not None:
-                chain.cancel()
 
     async def send_silence(self, *, force: bool = False) -> None:
         """Send one silence frame.
@@ -402,19 +443,15 @@ class _MediaRtpProtocol(asyncio.DatagramProtocol):
                 # hears upstream). Fall back to ffmpeg encoder when available.
                 samples = self._fmt.frame_samples if self._fmt else 160
                 payload = speex_silence_frame(self._codec.clock_rate or 8000)
-                if payload is None and self._speex is not None:
-                    payload = await self._speex.encode_silence()
-                if payload and (force or not self._talkback):
+                if payload:
                     self._send_payload(payload, samples=samples)
         except (ValueError, pylibsrtp.Error, OSError):
             return
 
     def send_pcm(self, pcm: bytes) -> None:
-        """Queue PCM for talkback; Speex frames are serialized on one task chain."""
+        """Queue PCM for talkback (G.711/Opus encode inline; Speex via the pump)."""
         if not self._talkback or self._codec is None or self._fmt is None:
             return
-        # Mark mic activity before encode so gap-fill does not inject silence
-        # while Speex ffmpeg is still producing the RTP payload.
         self._mic_queued_mono = time.monotonic()
         self._pcm.extend(pcm)
         name = self._codec.name.casefold()
@@ -423,6 +460,10 @@ class _MediaRtpProtocol(asyncio.DatagramProtocol):
         max_buffered = frame_bytes * 5
         if len(self._pcm) > max_buffered:
             del self._pcm[:-max_buffered]
+        if name == "speex":
+            # The streaming pump consumes self._pcm every 20 ms (see
+            # ``_speex_pump``); nothing to encode inline.
+            return
         while len(self._pcm) >= frame_bytes:
             chunk = bytes(self._pcm[:frame_bytes])
             del self._pcm[:frame_bytes]
@@ -436,42 +477,6 @@ class _MediaRtpProtocol(asyncio.DatagramProtocol):
                 except Exception:  # noqa: BLE001
                     continue
                 self._send_payload(payload, samples=self._opus.frame_samples)
-            elif name == "speex":
-                prev = self._speex_chain
-                epoch = self._speex_epoch
-
-                async def _run(
-                    frame: bytes = chunk,
-                    prior: asyncio.Task[None] | None = prev,
-                    expected: int = epoch,
-                ) -> None:
-                    if prior is not None:
-                        # Do not swallow CancelledError from *this* task; only
-                        # ignore a cancelled/failed predecessor so the chain
-                        # can stop when talkback is disabled.
-                        with contextlib.suppress(Exception):
-                            await prior
-                    if not self._talkback or self._speex_epoch != expected:
-                        return
-                    await self._send_speex_pcm(frame, expected)
-
-                self._speex_chain = asyncio.create_task(_run())
-
-    async def _send_speex_pcm(self, chunk: bytes, epoch: int) -> None:
-        if (
-            not self._talkback
-            or self._speex_epoch != epoch
-            or self._speex is None
-            or self._fmt is None
-        ):
-            return
-        payload = await self._speex.encode(chunk)
-        if (
-            payload
-            and self._talkback
-            and self._speex_epoch == epoch
-        ):
-            self._send_payload(payload, samples=self._fmt.frame_samples)
 
     def _send_payload(self, payload: bytes, *, samples: int) -> None:
         if (
@@ -508,6 +513,9 @@ class _MediaRtpProtocol(asyncio.DatagramProtocol):
 
     def close(self) -> None:
         self.set_talkback(False)
+        pump, self._speex_pump_task = self._speex_pump_task, None
+        if pump is not None:
+            pump.cancel()
         speex, self._speex = self._speex, None
         if speex is not None:
             with contextlib.suppress(RuntimeError):
@@ -895,8 +903,8 @@ class SrtpMediaSession:
         before the HomeKit return-audio ffmpeg pipeline produced PCM, so TX
         stalled (~5 s at fixed tx_pkts) and the door never heard the phone.
 
-        Gap-fill uses ``needs_uplink_gap_fill`` so in-flight Speex encodes are
-        not interrupted with canned silence (which would mute/mix into speech).
+        Speex (0.1.24): the streaming encoder pump owns the cadence; canned
+        silence is only a >150 ms fallback (``needs_uplink_gap_fill``).
         """
         try:
             while not self._ending:
@@ -907,7 +915,10 @@ class SrtpMediaSession:
                     and session.audio
                     and session.audio.direction in {"sendrecv", "recvonly"}
                 ):
-                    if not self.talkback_enabled:
+                    if self.audio.speex_streaming:
+                        if self.audio.needs_uplink_gap_fill():
+                            await self.audio.send_silence(force=True)
+                    elif not self.talkback_enabled:
                         await self.audio.send_silence()
                     elif self.audio.needs_uplink_gap_fill():
                         # Talkback armed but no mic ready this ptime — keep TX alive.
@@ -917,9 +928,10 @@ class SrtpMediaSession:
             raise
 
     async def _rtp_counter_log(self) -> None:
-        """Log audio rx/tx packet/byte counts every 5 s for the first 30 s."""
+        """Log audio rx/tx counts (and Speex encode lag) every 5 s for the first 120 s."""
         try:
             started = time.monotonic()
+            last_tx = 0
             while not self._ending:
                 await asyncio.sleep(RTP_COUNTER_LOG_INTERVAL)
                 if self._ending:
@@ -928,11 +940,19 @@ class SrtpMediaSession:
                 audio = self.audio
                 if audio is None:
                     continue
+                tx_delta = audio.tx_packets - last_tx
+                last_tx = audio.tx_packets
                 msg = (
                     f"RTP audio counters t={elapsed:.0f}s "
                     f"rx_pkts={audio.rx_packets} rx_bytes={audio.rx_bytes} "
-                    f"tx_pkts={audio.tx_packets} tx_bytes={audio.tx_bytes}"
+                    f"tx_pkts={audio.tx_packets} tx_bytes={audio.tx_bytes} "
+                    f"tx_last5s={tx_delta} (expect ~250)"
                 )
+                speex = audio._speex
+                if speex is not None:
+                    msg += (
+                        f" mic_frames={audio._mic_frames_encoded} " + speex.describe()
+                    )
                 _LOGGER.info("%s", msg)
                 if self.on_log:
                     with contextlib.suppress(Exception):

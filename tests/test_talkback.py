@@ -59,7 +59,7 @@ class GapFillAudio:
         self.silence_force: list[bool] = []
         self._last_tx_mono = 0.0
         self._mic_queued_mono = 0.0
-        self._speex_chain: asyncio.Task | None = None
+        self.speex_streaming = False
         self._talkback = True
         self.tx_packets = 0
 
@@ -76,23 +76,10 @@ class GapFillAudio:
         self,
         *,
         gap_fill_after: float = 0.018,
-        encode_budget: float = 0.1,
         now: float | None = None,
     ) -> bool:
-        # Mirror _MediaRtpProtocol.needs_uplink_gap_fill for the keepalive test.
-        now = time.monotonic() if now is None else now
-        tx_gap = self.tx_gap_seconds(now)
-        if tx_gap < gap_fill_after:
-            return False
-        if not self._talkback:
-            return True
-        mic_age = (
-            now - self._mic_queued_mono if self._mic_queued_mono > 0.0 else 999.0
-        )
-        inflight = self._speex_chain is not None and not self._speex_chain.done()
-        if tx_gap < encode_budget and (inflight or mic_age < gap_fill_after):
-            return False
-        return True
+        # Mirror the non-Speex branch of _MediaRtpProtocol.needs_uplink_gap_fill.
+        return self.tx_gap_seconds(now) >= gap_fill_after
 
     def note_mic_queued(self) -> None:
         self._mic_queued_mono = time.monotonic()
@@ -189,46 +176,7 @@ async def test_uplink_handoff_gap_fills_silence_until_mic_flows() -> None:
         )
         assert audio.tx_packets > before_mic
 
-        # Phase 3: Speex-like encode in flight with short TX lag — no inject.
-        audio.silence_force.clear()
-
-        async def _slow_encode() -> None:
-            await asyncio.sleep(0.05)
-
-        audio._speex_chain = asyncio.create_task(_slow_encode())
-        audio.note_mic_queued()
-        # Age TX enough for naive 18 ms check, but under encode_budget (100 ms).
-        audio._last_tx_mono = time.monotonic() - 0.03
-        await asyncio.sleep(0.04)
-        assert not audio.silence_force, (
-            f"in-flight Speex encode must not get silence injected: {audio.silence_force!r}"
-        )
-        await audio._speex_chain
-        audio._speex_chain = None
-        audio.note_mic_tx()
-
-        # Phase 4: stuck Speex (TX > encode_budget) while PCM keeps arriving —
-        # must force silence so tx_pkts cannot freeze again.
-        audio.silence_force.clear()
-
-        async def _stuck_encode() -> None:
-            await asyncio.sleep(0.3)
-
-        audio._speex_chain = asyncio.create_task(_stuck_encode())
-        audio._last_tx_mono = time.monotonic() - 0.15
-        for _ in range(4):
-            audio.note_mic_queued()  # refreshing mic_age must not block fill
-            await asyncio.sleep(0.02)
-        assert any(audio.silence_force), (
-            f"stuck Speex with fresh PCM must still gap-fill: {audio.silence_force!r}"
-        )
-        audio._speex_chain.cancel()
-        with contextlib.suppress(asyncio.CancelledError):
-            await audio._speex_chain
-        audio._speex_chain = None
-        audio.note_mic_tx()
-
-        # Phase 5: mic stalls — silence resumes (force=True).
+        # Phase 3: mic stalls — silence resumes (force=True).
         audio.silence_force.clear()
         await asyncio.sleep(0.12)
         assert any(audio.silence_force), "silence must resume when mic stalls"
@@ -239,33 +187,31 @@ async def test_uplink_handoff_gap_fills_silence_until_mic_flows() -> None:
         await asyncio.gather(task, return_exceptions=True)
 
 
-def test_needs_uplink_gap_fill_speex_inflight() -> None:
-    """Unit: short TX lag with Speex in flight must not gap-fill; long stall must."""
+def test_needs_uplink_gap_fill_speex_streaming_is_only_a_fallback() -> None:
+    """Streaming Speex: canned silence only after >150 ms without any TX."""
+    from c100x.const import SPEEX_FALLBACK_AFTER_S
     from c100x.srtp_media import _MediaRtpProtocol
 
-    class _Inflight:
+    class _Running:
+        running = True
+
+    class _Task:
         def done(self) -> bool:
             return False
 
-    class _Done:
-        def done(self) -> bool:
-            return True
-
     proto = _MediaRtpProtocol("audio", lambda *_: None)
     proto._talkback = True
-    # Healthy Speex: TX lag 50 ms, encode still running, mic just queued.
-    proto._last_tx_mono = time.monotonic() - 0.05
-    proto._mic_queued_mono = time.monotonic()
-    proto._speex_chain = _Inflight()  # type: ignore[assignment]
+    proto._speex = _Running()  # type: ignore[assignment]
+    proto._speex_pump_task = _Task()  # type: ignore[assignment]
+    assert proto.speex_streaming is True
+    proto._last_tx_mono = time.monotonic() - 0.05  # encoder lag/burst gap: no fill
     assert proto.needs_uplink_gap_fill() is False
-    # Stuck Speex: PCM keeps refreshing mic_age, but TX stalled > encode_budget.
-    proto._last_tx_mono = time.monotonic() - 0.15
-    proto._mic_queued_mono = time.monotonic()  # fresh accept must NOT block fill
+    proto._last_tx_mono = time.monotonic() - (SPEEX_FALLBACK_AFTER_S + 0.05)
     assert proto.needs_uplink_gap_fill() is True
-    proto._speex_chain = _Done()  # type: ignore[assignment]
-    proto._mic_queued_mono = time.monotonic() - 0.05
-    assert proto.needs_uplink_gap_fill() is True
-    proto._speex_chain = None
+    # Encoder gone: classic 18 ms gap fill again.
+    proto._speex = None
+    assert proto.speex_streaming is False
+    proto._last_tx_mono = time.monotonic() - 0.05
     assert proto.needs_uplink_gap_fill() is True
 
 
